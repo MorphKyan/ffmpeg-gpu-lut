@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* Experimental P010 BT.709 limited / left chroma FP32 LUT filter. */
+/* P010/P210 BT.709 matrix / left chroma FP32 LUT filter. */
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
@@ -19,6 +19,7 @@ typedef struct PendingFrame {
 } PendingFrame;
 typedef struct LutContext {
  const AVClass *class; char *file; int n; float *host; int profile; int async, depth; int chroma_up, chroma_down;
+ int input_422, out_range;
  PendingFrame pending[MAX_PENDING];
  int head, count, high_water; unsigned waits;
  AVCUDADeviceContext *hw; AVBufferRef *frames;
@@ -56,7 +57,11 @@ static int config(AVFilterLink *out){
  extern const unsigned int ff_vf_lut3d_fp32_cuda_ptx_len;
  if(!ff_filter_link(in)->hw_frames_ctx)return AVERROR(EINVAL);
  fc=(AVHWFramesContext*)ff_filter_link(in)->hw_frames_ctx->data;
- if(fc->sw_format!=AV_PIX_FMT_P010LE||(in->w&1)||(in->h&1))return AVERROR(EINVAL);
+ if((fc->sw_format!=AV_PIX_FMT_P010LE&&fc->sw_format!=AV_PIX_FMT_P210LE)||(in->w&1)||(in->h&1)){
+  av_log(ctx,AV_LOG_ERROR,"Require CUDA P010/P210 input with even width and height\n");return AVERROR(EINVAL);
+ }
+ s->input_422=fc->sw_format==AV_PIX_FMT_P210LE;
+ av_log(ctx,AV_LOG_VERBOSE,"CUDA LUT input=%s output=p010le size=%dx%d\n",s->input_422?"p210le":"p010le",in->w,in->h);
  s->hw=fc->device_ctx->hwctx;cu=s->hw->internal->cuda_dl;
  s->frames=av_hwframe_ctx_alloc(fc->device_ref);if(!s->frames)return AVERROR(ENOMEM);
  oc=(AVHWFramesContext*)s->frames->data;oc->format=AV_PIX_FMT_CUDA;oc->sw_format=AV_PIX_FMT_P010LE;oc->width=in->w;oc->height=in->h;
@@ -99,14 +104,18 @@ static int reap(AVFilterContext *ctx){
 }
 static int frame(AVFilterLink *link,AVFrame *in){
  AVFilterContext *ctx=link->dst;LutContext *s=ctx->priv;CudaFunctions *cu=s->hw->internal->cuda_dl;AVFrame *out=NULL;CUcontext dummy;int ret,w=in->width,h=in->height;
- int yp=in->linesize[0]/2,up=in->linesize[1]/2,op,cp;
+ int yp=in->linesize[0]/2,up=in->linesize[1]/2,op,cp,input_full,output_full;
  AVFrame *keep=NULL;
  int64_t t0=0,t1=0,t2=0,t3=0,t4=0,t5=0;
  if(s->profile)t0=av_gettime_relative();
- if(in->colorspace!=AVCOL_SPC_BT709||in->color_range!=AVCOL_RANGE_MPEG||in->color_primaries!=AVCOL_PRI_BT709||in->color_trc!=AVCOL_TRC_BT709||in->chroma_location!=AVCHROMA_LOC_LEFT){av_log(ctx,AV_LOG_ERROR,"Require explicit BT709/tv/left metadata\n");ret=AVERROR(EINVAL);goto fail;}
+ if(in->colorspace!=AVCOL_SPC_BT709||(in->color_range!=AVCOL_RANGE_MPEG&&in->color_range!=AVCOL_RANGE_JPEG)||in->chroma_location!=AVCHROMA_LOC_LEFT){av_log(ctx,AV_LOG_ERROR,"Require explicit BT709 matrix, limited/full range and left chroma metadata\n");ret=AVERROR(EINVAL);goto fail;}
+ input_full=in->color_range==AVCOL_RANGE_JPEG;
+ output_full=s->out_range==AVCOL_RANGE_UNSPECIFIED?input_full:s->out_range==AVCOL_RANGE_JPEG;
  out=av_frame_alloc();if(!out){ret=AVERROR(ENOMEM);goto fail;}
  if((ret=av_hwframe_get_buffer(s->frames,out,0))<0)goto fail;
  if((ret=av_frame_copy_props(out,in))<0)goto fail;
+ out->color_range=output_full?AVCOL_RANGE_JPEG:AVCOL_RANGE_MPEG;
+ out->chroma_location=AVCHROMA_LOC_LEFT;
  if(s->async){keep=av_frame_clone(out);if(!keep){ret=AVERROR(ENOMEM);goto fail;}}
  op=out->linesize[0]/2;cp=out->linesize[1]/2;
  if(s->profile)t1=av_gettime_relative();
@@ -114,12 +123,12 @@ static int frame(AVFilterLink *link,AVFrame *in){
  if(s->async&&(ret=reap(ctx))<0)goto pop_fail;
  if(s->profile)t2=av_gettime_relative();
  if(!s->chroma_up&&!s->chroma_down){
-  void *args[]={&in->data[0],&in->data[1],&yp,&up,&out->data[0],&out->data[1],&op,&cp,&w,&h,&s->lut,&s->n,&s->chroma_up};
+  void *args[]={&in->data[0],&in->data[1],&yp,&up,&out->data[0],&out->data[1],&op,&cp,&w,&h,&s->lut,&s->n,&s->input_422,&input_full,&output_full};
   ret=CU(cu->cuLaunchKernel(s->fused,(w+31)/32,(h+7)/8,1,32,8,1,0,s->hw->stream,args,NULL));
  }else{
- {void *args[]={&in->data[0],&in->data[1],&yp,&up,&out->data[0],&op,&s->temp,&w,&h,&s->lut,&s->n};
+ {void *args[]={&in->data[0],&in->data[1],&yp,&up,&out->data[0],&op,&s->temp,&w,&h,&s->lut,&s->n,&s->input_422,&input_full,&output_full};
  ret=CU(cu->cuLaunchKernel(s->main,(w+31)/32,(h+7)/8,1,32,8,1,0,s->hw->stream,args,NULL));}
- if(ret>=0){void *args[]={&s->temp,&out->data[1],&cp,&w,&h};ret=CU(cu->cuLaunchKernel(s->chroma,(w/2+31)/32,(h/2+7)/8,1,32,8,1,0,s->hw->stream,args,NULL));}
+ if(ret>=0){void *args[]={&s->temp,&out->data[1],&cp,&w,&h,&output_full};ret=CU(cu->cuLaunchKernel(s->chroma,(w/2+31)/32,(h/2+7)/8,1,32,8,1,0,s->hw->stream,args,NULL));}
  }
  if(s->profile)t3=av_gettime_relative();
  if(s->async&&ret>=0){
@@ -154,8 +163,13 @@ static void uninit(AVFilterContext *ctx){
  if(s->temp)cu->cuMemFree(s->temp);if(s->lut)cu->cuMemFree(s->lut);if(s->module)cu->cuModuleUnload(s->module);CU(cu->cuCtxPopCurrent(&dummy));}}
  av_buffer_unref(&s->frames);av_freep(&s->host);
 }
-static const AVOption options[]={ {"file","Cube LUT with unit domain",offsetof(LutContext,file),AV_OPT_TYPE_STRING,{.str=NULL},0,0,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"profile","Log host allocation/launch/synchronization time",offsetof(LutContext,profile),AV_OPT_TYPE_BOOL,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"async","Retain frames until CUDA events complete",offsetof(LutContext,async),AV_OPT_TYPE_BOOL,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"depth","Maximum retained frame pairs",offsetof(LutContext,depth),AV_OPT_TYPE_INT,{.i64=4},1,MAX_PENDING,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"chroma_up","Chroma reconstruction: 0 bilinear, 1 Catmull-Rom",offsetof(LutContext,chroma_up),AV_OPT_TYPE_INT,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"chroma_down","Chroma reduction: 0 original, 1 Lanczos2 low-pass",offsetof(LutContext,chroma_down),AV_OPT_TYPE_INT,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{NULL}};
+static const AVOption options[]={ {"file","Cube LUT with unit domain",offsetof(LutContext,file),AV_OPT_TYPE_STRING,{.str=NULL},0,0,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"profile","Log host allocation/launch/synchronization time",offsetof(LutContext,profile),AV_OPT_TYPE_BOOL,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"async","Retain frames until CUDA events complete",offsetof(LutContext,async),AV_OPT_TYPE_BOOL,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"depth","Maximum retained frame pairs",offsetof(LutContext,depth),AV_OPT_TYPE_INT,{.i64=4},1,MAX_PENDING,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"chroma_up","Chroma reconstruction: 0 bilinear, 1 Catmull-Rom",offsetof(LutContext,chroma_up),AV_OPT_TYPE_INT,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},{"chroma_down","Chroma reduction: 0 original, 1 Lanczos2 low-pass",offsetof(LutContext,chroma_down),AV_OPT_TYPE_INT,{.i64=0},0,1,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM},
+ {"out_range","Output range (auto follows each input frame)",offsetof(LutContext,out_range),AV_OPT_TYPE_INT,{.i64=AVCOL_RANGE_UNSPECIFIED},AVCOL_RANGE_UNSPECIFIED,AVCOL_RANGE_JPEG,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM,.unit="out_range"},
+ {"auto","Follow input range",0,AV_OPT_TYPE_CONST,{.i64=AVCOL_RANGE_UNSPECIFIED},0,0,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM,.unit="out_range"},
+ {"limited","Limited output range",0,AV_OPT_TYPE_CONST,{.i64=AVCOL_RANGE_MPEG},0,0,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM,.unit="out_range"},
+ {"full","Full output range",0,AV_OPT_TYPE_CONST,{.i64=AVCOL_RANGE_JPEG},0,0,AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM,.unit="out_range"},
+ {NULL}};
 static const AVClass klass={.class_name="lut3d_fp32_cuda",.item_name=av_default_item_name,.option=options,.version=LIBAVUTIL_VERSION_INT};
 static const AVFilterPad inputs[]={{.name="default",.type=AVMEDIA_TYPE_VIDEO,.filter_frame=frame}};
 static const AVFilterPad outputs[]={{.name="default",.type=AVMEDIA_TYPE_VIDEO,.config_props=config}};
-const FFFilter ff_vf_lut3d_fp32_cuda={.p.name="lut3d_fp32_cuda",.p.description="FP32 tetrahedral LUT on CUDA P010",.p.priv_class=&klass,.priv_size=sizeof(LutContext),.init=init,.uninit=uninit,FILTER_INPUTS(inputs),FILTER_OUTPUTS(outputs),FILTER_SINGLE_PIXFMT(AV_PIX_FMT_CUDA),.flags_internal=FF_FILTER_FLAG_HWFRAME_AWARE};
+const FFFilter ff_vf_lut3d_fp32_cuda={.p.name="lut3d_fp32_cuda",.p.description="FP32 tetrahedral LUT on CUDA P010/P210 to P010",.p.priv_class=&klass,.priv_size=sizeof(LutContext),.init=init,.uninit=uninit,FILTER_INPUTS(inputs),FILTER_OUTPUTS(outputs),FILTER_SINGLE_PIXFMT(AV_PIX_FMT_CUDA),.flags_internal=FF_FILTER_FLAG_HWFRAME_AWARE};

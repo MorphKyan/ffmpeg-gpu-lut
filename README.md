@@ -7,9 +7,13 @@ script is required. The rest of the FFmpeg source tree and history are retained.
 
 ## GPU LUT filter
 
-- CUDA P010 input/output (10-bit 4:2:0), with even width and height.
-- Requires explicit BT.709 matrix, primaries and transfer metadata,
-  limited range, and left chroma location on every frame.
+- CUDA P010 (10-bit 4:2:0) or P210 (10-bit 4:2:2) input, and CUDA P010 output,
+  with even width and height. P210 retains full-height chroma until after the LUT.
+- Requires an explicit BT.709 YUV matrix, limited or full range, and left
+  chroma location on every frame. Input primaries and transfer characteristics
+  are interpreted by the selected LUT, not required to be BT.709.
+- `out_range=auto` (default) follows each input frame's range; `limited` and
+  `full` select an explicit output range. Quantization and metadata agree.
 - RGB `.cube` 3D LUTs, size 2..129, finite values, unit domain `[0,1]`;
   1D shapers are not supported.
 - FP32 tetrahedral interpolation; RGB lookup coordinates and preconverted
@@ -19,8 +23,10 @@ script is required. The rest of the FFmpeg source tree and history are retained.
 - `async=0` synchronizes each frame. `async=1:depth=4` retains input and output
   frames until CUDA events complete (depth 1..8).
 
-These metadata checks describe the supported processing assumptions;
-labeling a log-encoded source as BT.709 does not transform its transfer curve.
+The filter preserves primaries and transfer metadata; set the LUT's target
+primaries/transfer after it. It does not apply an additional log or gamut
+conversion. RGB LUT coordinates are clamped to [0,1]; intermediate values stay
+FP32 and are only clamped to the storage range and quantized at P010 output.
 
 ## Build
 
@@ -69,6 +75,28 @@ executable path alone is insufficient for that graph.
 ```
 
 See `ffmpeg -h filter=lut3d_fp32_cuda` and `doc/filters.texi` for filter options.
+
+### Sony S-Log3 10-bit 4:2:2
+
+The helper enables H.264 and HEVC NVDEC. A GPU/driver supporting the source's
+4:2:2 codec is required; the filter does not silently convert P210 to P010 on
+input. For a source whose Sony XML confirms the Rec.709 YUV matrix and whose
+selected LUT converts S-Log3/S-Gamut3.Cine to Rec.709 SDR:
+
+```sh
+./install/bin/ffmpeg \
+  -hwaccel cuda -hwaccel_output_format cuda -i input.mp4 \
+  -map 0:v:0 \
+  -vf "setparams=colorspace=bt709,lut3d_fp32_cuda=file='look.cube':out_range=auto,setparams=color_primaries=bt709:color_trc=bt709" \
+  -c:v av1_nvenc -preset p7 -tune uhq -multipass fullres \
+  -rc vbr -cq:v 20 -b:v 0 -spatial-aq 1 -temporal-aq 0 \
+  -rc-lookahead 32 -bf 7 -b_ref_mode middle -g 300 output.mp4
+```
+
+This supplements the known matrix without changing S-Log3 code values. Input
+range must already be explicit; a full-range source produces full-range P010
+by default. Use `out_range=limited` when that delivery range is required.
+For testing, see `tools/tests/README.gpu-lut.md`.
 
 ## Manual updates
 

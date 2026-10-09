@@ -47,10 +47,10 @@ cd -- "$BUILD_DIR"
     --disable-vulkan --disable-libplacebo \
     --enable-ffmpeg --enable-ffprobe --enable-cuda-nvcc --enable-ffnvcodec \
     --enable-nvdec --enable-nvenc \
-    --enable-decoder=hevc,av1 --enable-encoder=av1_nvenc,hevc_nvenc \
-    --enable-hwaccel=hevc_nvdec \
+    --enable-decoder=h264,hevc,av1 --enable-encoder=av1_nvenc,hevc_nvenc \
+    --enable-hwaccel=h264_nvdec,hevc_nvdec \
     --enable-demuxer=mov --enable-muxer=mp4,null \
-    --enable-parser=hevc,av1 --enable-protocol=file,pipe \
+    --enable-parser=h264,hevc,av1 --enable-protocol=file,pipe \
     --enable-filter=lut3d_fp32_cuda,scale_cuda,setparams,null \
     --cc="$CC" --cxx="$CXX" --nvcc="$NVCC" \
     --nvccflags="-ccbin $CXX -gencode arch=compute_$CUDA_ARCH,code=sm_$CUDA_ARCH -O2" \

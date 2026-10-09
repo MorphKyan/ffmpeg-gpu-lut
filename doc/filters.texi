@@ -18088,13 +18088,19 @@ This filter supports the @code{interp} option as @ref{commands}.
 
 @section lut3d_fp32_cuda
 
-Apply a 3D RGB LUT to CUDA P010 frames using FP32 tetrahedral interpolation.
+Apply a 3D RGB LUT to CUDA P010 or P210 frames using FP32 tetrahedral interpolation,
+producing CUDA P010 output.
 This filter is supplied by the ffmpeg-gpu-lut fork.
 
 Input and output remain in CUDA device memory. Input dimensions must be even;
-frames must declare BT.709 matrix, primaries and transfer characteristics,
-limited range, and left chroma location. This filter does not perform an
-automatic transfer-function or primaries conversion.
+frames must declare a BT.709 YUV matrix, limited or full range, and left chroma
+location. P210 input retains its full-height chroma until after the LUT; only
+horizontal chroma reconstruction is needed. Output is 10-bit 4:2:0.
+This filter does not perform an automatic transfer-function or primaries
+conversion: the LUT must match the source encoding. Primaries and transfer
+metadata are preserved; set the LUT's target metadata downstream when needed.
+RGB lookup coordinates are clamped to [0,1]. Intermediate values remain FP32;
+final output is clamped to the 10-bit storage range and quantized.
 
 @table @option
 @item file
@@ -18104,6 +18110,12 @@ Values must be finite and DOMAIN_MIN/MAX must be 0/1. 1D shapers are unsupported
 @item async
 Retain frames until CUDA events complete instead of synchronizing every frame.
 Default is 0 (synchronous); set to 1 for asynchronous submission.
+
+@item out_range
+Output range: @code{auto} follows each input frame (default), @code{limited}
+or @code{full} selects an explicit range. The input is normalized using its
+declared range; output quantization and the output range metadata use the
+selected range. Unspecified input range is rejected.
 
 @item depth
 Maximum retained frame pairs in asynchronous mode, from 1 to 8. Default is 4.
