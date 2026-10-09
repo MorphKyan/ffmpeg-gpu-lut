@@ -56,3 +56,17 @@
 /libavfilter/vulkan/*.c
 /.*/
 !/.forgejo/
+
+# Local dependencies, builds, workflows and research (not part of the fork).
+/.local/
+/toolchain/
+/build/
+/install/
+/experiments/
+/data/
+/archive.py
+/batch_transcode.py
+/env.sh
+/build.sh
+__pycache__/
+*.pyc

@@ -18086,6 +18086,46 @@ Interpolate values using a prism.
 
 This filter supports the @code{interp} option as @ref{commands}.
 
+@section lut3d_fp32_cuda
+
+Apply a 3D RGB LUT to CUDA P010 frames using FP32 tetrahedral interpolation.
+This filter is supplied by the ffmpeg-gpu-lut fork.
+
+Input and output remain in CUDA device memory. Input dimensions must be even;
+frames must declare BT.709 matrix, primaries and transfer characteristics,
+limited range, and left chroma location. This filter does not perform an
+automatic transfer-function or primaries conversion.
+
+@table @option
+@item file
+Required path to an RGB @code{.cube} 3D LUT. Supported sizes are 2 through 129.
+Values must be finite and DOMAIN_MIN/MAX must be 0/1. 1D shapers are unsupported.
+
+@item async
+Retain frames until CUDA events complete instead of synchronizing every frame.
+Default is 0 (synchronous); set to 1 for asynchronous submission.
+
+@item depth
+Maximum retained frame pairs in asynchronous mode, from 1 to 8. Default is 4.
+
+@item chroma_up
+Chroma reconstruction: 0 for bilinear (default), 1 for Catmull--Rom.
+
+@item chroma_down
+Chroma reduction: 0 for the original 3-by-2 sampler (default), 1 for Lanczos2.
+The default sampling combination uses a fused kernel with shared memory;
+other combinations use two kernels and floating-point GPU scratch storage.
+
+@item profile
+Log host allocation, context, launch, synchronization and release timing.
+Default is 0. These timings are host diagnostics, not kernel execution timings.
+@end table
+
+For example:
+@example
+ffmpeg -hwaccel cuda -hwaccel_output_format cuda -i input.mp4 -vf lut3d_fp32_cuda=file=look.cube -c:v av1_nvenc output.mp4
+@end example
+
 @section lumakey
 
 Turn certain luma values into transparency.

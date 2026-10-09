@@ -701,3 +701,5 @@ OPENCL = $(subst $(SRC_PATH)/,,$(wildcard $(SRC_PATH)/libavfilter/opencl/*.cl))
 libavfilter/opencl/%.c: TAG = OPENCL
 libavfilter/opencl/%.c: $(SRC_PATH)/libavfilter/opencl/%.cl
 	$(M)$(SRC_PATH)/tools/source2c $< $@
+
+OBJS-$(CONFIG_LUT3D_FP32_CUDA_FILTER) += vf_lut3d_fp32_cuda.o vf_lut3d_fp32_cuda.ptx.o cuda/load_helper.o

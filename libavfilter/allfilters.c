@@ -637,6 +637,7 @@ extern  const FFFilter ff_vsrc_buffer;
 extern  const FFFilter ff_asink_abuffer;
 extern  const FFFilter ff_vsink_buffer;
 
+extern const FFFilter ff_vf_lut3d_fp32_cuda;
 #include "libavfilter/filter_list.c"
 
 

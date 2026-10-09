@@ -1,3 +1,103 @@
+# ffmpeg-gpu-lut
+
+A custom FFmpeg fork with the `lut3d_fp32_cuda` filter for an
+NVDEC → CUDA FP32 3D LUT → NVENC pipeline. Video pixels remain on the GPU.
+The filter is integrated directly into `libavfilter`; no source installation
+script is required. The rest of the FFmpeg source tree and history are retained.
+
+## GPU LUT filter
+
+- CUDA P010 input/output (10-bit 4:2:0), with even width and height.
+- Requires explicit BT.709 matrix, primaries and transfer metadata,
+  limited range, and left chroma location on every frame.
+- RGB `.cube` 3D LUTs, size 2..129, finite values, unit domain `[0,1]`;
+  1D shapers are not supported.
+- FP32 tetrahedral interpolation; RGB lookup coordinates and preconverted
+  floating-point YUV output nodes. Final output is quantized to P010.
+- Default bilinear chroma reconstruction and 3×2 chroma reduction use a
+  fused CUDA kernel. Optional Catmull–Rom/Lanczos2 paths use GPU scratch storage.
+- `async=0` synchronizes each frame. `async=1:depth=4` retains input and output
+  frames until CUDA events complete (depth 1..8).
+
+These metadata checks describe the supported processing assumptions;
+labeling a log-encoded source as BT.709 does not transform its transfer curve.
+
+## Build
+
+Use FFmpeg's normal `configure` and `make`, or the optional Linux/WSL helper:
+
+```sh
+git clone https://github.com/FFmpeg/nv-codec-headers.git .local/nv-codec-headers
+# Select the dependency revision you want before building.
+git -C .local/nv-codec-headers checkout <tag-or-commit>
+CUDA_HOME=/usr/local/cuda-13.3 CC=gcc-15 CXX=g++-15 CUDA_ARCH=120 JOBS=6 \
+  ./tools/build-gpu-lut.sh
+```
+
+The helper installs headers into `.local/prefix`, builds in `build/gpu-lut`,
+and installs to `install/`. Set `HEADERS_DIR`, `DEPS_PREFIX`, `BUILD_DIR`,
+`PREFIX` or `NVCC` to override these paths. Already installed headers can also
+be discovered through `pkg-config`. Additional arguments are passed to
+`configure`; the helper's default configuration enables only the video
+components needed for this pipeline. Audio is supported through stream copy.
+
+Build prerequisites: a C/C++ toolchain compatible with your CUDA Toolkit,
+GNU Make, pkg-config, NASM for this x86 build, and nv-codec-headers. Running the
+pipeline also requires a compatible NVIDIA GPU and driver.
+
+The original verified setup used CUDA 13.3, GCC/G++ 15 and `sm_120` (RTX 5060),
+FFmpeg base `98e9256` and nv-codec-headers `eddcea9`. Other versions need validation.
+NVCC builds use `--enable-nonfree`; see the upstream licensing information below.
+The helper produces Linux binaries under WSL, not Windows `.exe` files.
+
+## Use from an external workflow
+
+Point your transcoding scripts at `install/bin/ffmpeg` and `install/bin/ffprobe`,
+or the installation directory selected with `PREFIX`. Workflow scripts such as
+those in `D:\CompressWorkflow` live outside this fork. A Windows workflow can
+invoke a WSL build through `wsl`; a native Windows executable requires a separate
+Windows build setup.
+Workflows must select `lut3d_fp32_cuda` with CUDA hardware frames. An existing
+Vulkan/libplacebo filter graph needs to be adapted to this filter; changing the
+executable path alone is insufficient for that graph.
+
+```sh
+./install/bin/ffmpeg \
+  -hwaccel cuda -hwaccel_output_format cuda -i input.mp4 \
+  -map 0:v:0 -vf 'lut3d_fp32_cuda=file=look.cube' \
+  -c:v av1_nvenc -preset p7 -cq:v 23 -b:v 0 output.mp4
+```
+
+See `ffmpeg -h filter=lut3d_fp32_cuda` and `doc/filters.texi` for filter options.
+
+## Manual updates
+
+Keep this fork's GPU LUT changes committed before merging a selected upstream
+FFmpeg revision. Build and validate after the merge: this filter uses internal
+FFmpeg APIs, so upstream updates may require adaptation. Update nv-codec-headers
+explicitly in its own checkout and rerun the build helper; the helper does not
+fetch or change dependency revisions. Use a fresh `BUILD_DIR` when changing
+FFmpeg, CUDA or compiler versions to avoid stale objects. Record the tested
+FFmpeg/header commits and toolkit/driver versions with your release.
+
+The upstream remote in the prepared local checkout is named `upstream`.
+Add your own GitHub repository as `origin` when it is ready. A fresh clone of
+your fork may instead require adding `upstream` explicitly:
+
+```sh
+git remote add upstream https://github.com/FFmpeg/FFmpeg.git
+git fetch upstream
+# Commit your local changes first, then select a revision to merge.
+git merge <upstream-tag-or-commit>
+```
+
+`.local/`, `toolchain/`, `build/` and `install/` are ignored local storage.
+Historical workflow scripts, media and research are not part of this fork.
+Custom-fork changes belong in your own repository; the contribution instructions
+below describe contributions to upstream FFmpeg.
+
+---
+
 # FFmpeg README
 
 FFmpeg is a collection of libraries and tools to process multimedia content
