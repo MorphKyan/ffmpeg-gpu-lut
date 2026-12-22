@@ -473,6 +473,12 @@ default is @code{-1}
 specify number of lookahead entries for ISM files (from 0 to 255),
 default is @code{0}
 
+@item mdta_exclude @var{keys}
+When @code{use_metadata_tags} is enabled, omit the specified comma-separated
+keys from the mdta atom. This does not affect native MP4 fields. For example,
+excluding @code{creation_time} avoids writing a second copy of the time already
+stored in the movie header. By default all keys are written.
+
 @item min_frag_duration @var{duration}
 do not create fragments that are shorter than @var{duration} microseconds long
 

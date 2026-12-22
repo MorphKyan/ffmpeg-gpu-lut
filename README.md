@@ -5,6 +5,15 @@ NVDEC → CUDA FP32 3D LUT → NVENC pipeline. Video pixels remain on the GPU.
 The filter is integrated directly into `libavfilter`; no source installation
 script is required. The rest of the FFmpeg source tree and history are retained.
 
+## Dolby Vision archive (separate from LUT grading)
+
+Use `ffmpeg-dovi-archive INPUT.mp4 OUTPUT.mp4` for a validated single-layer
+HEVC DV 8.4 → AV1 NVENC DV 10.4 archive. CQ defaults to 23. It preserves VFR
+and ancillary tracks, or reports why it could not. A graded image must not
+reuse its old Dolby metadata. See [supported inputs, production build, review
+files and verification](doc/gpu-dovi-archive.md). The developer LUT-only
+binary is not a general-purpose FFmpeg replacement.
+
 ## GPU LUT filter
 
 - CUDA P010 (10-bit 4:2:0) or P210 (10-bit 4:2:2) input, and CUDA P010 output,

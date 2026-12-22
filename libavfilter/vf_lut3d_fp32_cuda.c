@@ -114,6 +114,10 @@ static int frame(AVFilterLink *link,AVFrame *in){
  out=av_frame_alloc();if(!out){ret=AVERROR(ENOMEM);goto fail;}
  if((ret=av_hwframe_get_buffer(s->frames,out,0))<0)goto fail;
  if((ret=av_frame_copy_props(out,in))<0)goto fail;
+ /* As for the software lut3d filter, scene metadata describes the pixels
+  * before the transform. Never attach the old Dolby RPU to graded output. */
+ av_frame_side_data_remove_by_props(&out->side_data, &out->nb_side_data,
+                                    AV_SIDE_DATA_PROP_COLOR_DEPENDENT);
  out->color_range=output_full?AVCOL_RANGE_JPEG:AVCOL_RANGE_MPEG;
  out->chroma_location=AVCHROMA_LOC_LEFT;
  if(s->async){keep=av_frame_clone(out);if(!keep){ret=AVERROR(ENOMEM);goto fail;}}

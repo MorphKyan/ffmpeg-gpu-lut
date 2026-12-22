@@ -158,6 +158,8 @@ static const AVOption options[] = {
                                                             OFFSET(intra_refresh),AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, VE },
     { "timing-info",  "Include timing info in sequence/frame headers",
                                                             OFFSET(timing_info),  AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, VE },
+    { "dolbyvision",   "Encode per-frame Dolby Vision Profile 10.4 metadata from matching HLG input",
+                                                            OFFSET(dovi.enable),  AV_OPT_TYPE_BOOL,  { .i64 = 0 }, 0, 1, VE },
     { "extra_sei",    "Pass on extra SEI data (e.g. a53 cc) to be included in the bitstream",
                                                             OFFSET(extra_sei),    AV_OPT_TYPE_BOOL,  { .i64 = 1 }, 0, 1, VE },
     { "a53cc",        "Use A53 Closed Captions (if available)", OFFSET(a53_cc),   AV_OPT_TYPE_BOOL,  { .i64 = 1 }, 0, 1, VE },

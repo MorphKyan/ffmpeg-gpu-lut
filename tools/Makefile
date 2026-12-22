@@ -32,9 +32,16 @@ tools/scale_slice_test$(EXESUF): tools/decode_simple.o
 
 tools/decode_simple.o: | tools
 
-OUTDIRS += tools
+# The RPU comparator uses internal symbols. Build it only on explicit request,
+# always against the exact static libraries (also in builds with both flavors).
+tools/dovi_validation/compare$(EXESUF): tools/dovi_validation/compare.o libavcodec/libavcodec.a libavutil/libavutil.a
+	$(call LINK,$(LDFLAGS) $(LDEXEFLAGS) $(LD_O) $^ $(EXTRALIBS-avcodec) $(EXTRALIBS-avutil) $(EXTRALIBS))
+
+tools/dovi_validation/compare.o: | tools/dovi_validation
+-include $(wildcard tools/dovi_validation/compare.d)
+OUTDIRS += tools tools/dovi_validation
 
 clean::
-	$(RM) $(CLEANSUFFIXES:%=tools/%)
+	$(RM) $(CLEANSUFFIXES:%=tools/%) $(CLEANSUFFIXES:%=tools/dovi_validation/%) tools/dovi_validation/compare$(EXESUF)
 
 -include $(wildcard tools/*.d)

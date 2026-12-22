@@ -242,6 +242,7 @@ typedef struct MOVMuxContext {
     int64_t reserved_header_pos;
 
     char *major_brand;
+    char *mdta_exclude;
 
     int per_stream_grouping;
     AVFormatContext *fc;
