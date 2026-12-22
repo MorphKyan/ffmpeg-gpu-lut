@@ -35,6 +35,10 @@ typedef void ID3D11Device;
 #include "libavutil/fifo.h"
 #include "libavutil/opt.h"
 #include "hwconfig.h"
+#include "config_components.h"
+#if CONFIG_AV1_NVENC_ENCODER
+#include "dovi_rpu.h"
+#endif
 
 #include "avcodec.h"
 
@@ -97,6 +101,11 @@ typedef struct NvencSurface
 typedef struct NvencFrameData
 {
     int64_t duration;
+#if CONFIG_AV1_NVENC_ENCODER
+    int64_t dovi_pts;
+    uint8_t *dovi_t35;
+    int dovi_size;
+#endif
 
     void        *frame_opaque;
     AVBufferRef *frame_opaque_ref;
@@ -259,6 +268,9 @@ typedef struct NvencContext
     int tuning_info;
     int multipass;
     int ldkfs;
+#if CONFIG_AV1_NVENC_ENCODER
+    DOVIContext dovi;
+#endif
     int extra_sei;
     int intra_refresh;
     int single_slice_intra_refresh;

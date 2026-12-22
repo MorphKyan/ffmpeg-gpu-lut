@@ -26,6 +26,7 @@
 #include "hevc/sei.h"
 #if CONFIG_AV1_NVENC_ENCODER
 #include "av1.h"
+#include "av1_parse.h"
 #endif
 
 #include "libavutil/hwcontext_cuda.h"
@@ -1546,6 +1547,11 @@ static av_cold int nvenc_setup_av1_config(AVCodecContext *avctx)
             || ctx->data_pix_fmt == AV_PIX_FMT_YUVJ420P || ctx->data_pix_fmt == AV_PIX_FMT_YUVJ422P || ctx->data_pix_fmt == AV_PIX_FMT_YUVJ444P);
     }
 
+    if (avctx->chroma_sample_location == AVCHROMA_LOC_LEFT)
+        av1->chromaSamplePosition = AV1_CSP_VERTICAL;
+    else if (avctx->chroma_sample_location == AVCHROMA_LOC_TOPLEFT)
+        av1->chromaSamplePosition = AV1_CSP_COLOCATED;
+
     if (IS_YUV444(ctx->data_pix_fmt)) {
         av_log(avctx, AV_LOG_ERROR, "AV1 High Profile not supported, required for 4:4:4 encoding\n");
         return AVERROR(ENOTSUP);
@@ -2039,6 +2045,10 @@ av_cold int ff_nvenc_encode_close(AVCodecContext *avctx)
     NV_ENCODE_API_FUNCTION_LIST *p_nvenc = &dl_fn->nvenc_funcs;
     int i, res;
 
+#if CONFIG_AV1_NVENC_ENCODER
+    ff_dovi_ctx_unref(&ctx->dovi);
+#endif
+
     /* the encoder has to be flushed before it can be closed */
     if (ctx->nvencoder) {
         NV_ENC_PIC_PARAMS params        = { .version        = NV_ENC_PIC_PARAMS_VER,
@@ -2057,8 +2067,12 @@ av_cold int ff_nvenc_encode_close(AVCodecContext *avctx)
     av_fifo_freep2(&ctx->unused_surface_queue);
 
     if (ctx->frame_data_array) {
-        for (i = 0; i < ctx->frame_data_array_nb; i++)
+        for (i = 0; i < ctx->frame_data_array_nb; i++) {
+#if CONFIG_AV1_NVENC_ENCODER
+            av_freep(&ctx->frame_data_array[i].dovi_t35);
+#endif
             av_buffer_unref(&ctx->frame_data_array[i].frame_opaque_ref);
+        }
         av_freep(&ctx->frame_data_array);
     }
 
@@ -2145,6 +2159,26 @@ av_cold int ff_nvenc_encode_init(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_ERROR, "Packed RGB input, but RGB support is disabled.\n");
         return AVERROR(EINVAL);
     }
+
+#if CONFIG_AV1_NVENC_ENCODER
+    if (avctx->codec_id == AV_CODEC_ID_AV1 && ctx->dovi.enable) {
+        if (ctx->data_pix_fmt != AV_PIX_FMT_P010 &&
+            ctx->data_pix_fmt != AV_PIX_FMT_YUV420P10) {
+            av_log(avctx, AV_LOG_ERROR, "Dolby Vision requires 10-bit 4:2:0 input.\n");
+            return AVERROR(EINVAL);
+        }
+        if (avctx->colorspace != AVCOL_SPC_BT2020_NCL ||
+            avctx->color_primaries != AVCOL_PRI_BT2020 ||
+            avctx->color_trc != AVCOL_TRC_ARIB_STD_B67 ||
+            avctx->color_range != AVCOL_RANGE_MPEG) {
+            av_log(avctx, AV_LOG_ERROR, "AV1 Dolby Vision requires limited-range BT.2020 HLG (Profile 10.4).\n");
+            return AVERROR(EINVAL);
+        }
+        ctx->dovi.logctx = avctx;
+        if ((ret = ff_dovi_configure(&ctx->dovi, avctx)) < 0)
+            return ret;
+    }
+#endif
 
     ctx->frame = av_frame_alloc();
     if (!ctx->frame)
@@ -2584,6 +2618,25 @@ static int nvenc_store_frame_data(AVCodecContext *avctx, NV_ENC_PIC_PARAMS *pic_
             return AVERROR(ENOMEM);
     }
 
+#if CONFIG_AV1_NVENC_ENCODER
+    if (ctx->dovi.cfg.dv_profile) {
+        const AVFrameSideData *sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
+        if (!sd || frame->pts == AV_NOPTS_VALUE || frame_data->dovi_t35) {
+            av_log(avctx, AV_LOG_ERROR, "Missing Dolby Vision metadata/PTS or unconsumed metadata slot.\n");
+            return AVERROR_INVALIDDATA;
+        }
+        if (ff_dovi_guess_profile_hevc(av_dovi_get_header((const AVDOVIMetadata *)sd->data)) != 8) {
+            av_log(avctx, AV_LOG_ERROR, "Expected a base-layer-compatible Profile 8 RPU.\n");
+            return AVERROR_INVALIDDATA;
+        }
+        res = ff_dovi_rpu_generate(&ctx->dovi, (const AVDOVIMetadata *)sd->data,
+                                   FF_DOVI_WRAP_T35, &frame_data->dovi_t35, &frame_data->dovi_size);
+        if (res < 0)
+            return res;
+        frame_data->dovi_pts = frame->pts;
+    }
+#endif
+
     frame_data->duration = frame->duration;
     frame_data->frame_opaque = frame->opaque;
 
@@ -2593,13 +2646,87 @@ static int nvenc_store_frame_data(AVCodecContext *avctx, NV_ENC_PIC_PARAMS *pic_
     return res;
 }
 
+#if CONFIG_AV1_NVENC_ENCODER
+/* A single NVENC temporal unit can contain hidden references preceding the one
+ * display event (including show_existing_frame). Its input-OBU API attaches
+ * payloads to coded pictures, which is not the display order with B frames. */
+static int nvenc_insert_dovi(AVPacket *pkt, const NvencFrameData *frame)
+{
+    int insert = -1, ext = 0, n = 0, ret, old = pkt->size;
+    uint8_t hdr[8], *dst;
+    unsigned size;
+
+    if (!frame->dovi_t35 || frame->dovi_pts != pkt->pts ||
+        frame->dovi_size <= 0 || frame->dovi_size > INT_MAX - 16)
+        return AVERROR_INVALIDDATA;
+
+    for (int pos = 0; pos < old;) {
+        int64_t payload;
+        int header, type, tid, sid;
+        int len = parse_obu_header(pkt->data + pos, old - pos, &payload,
+                                   &header, &type, &tid, &sid);
+        if (len <= 0 || sid)
+            return AVERROR_INVALIDDATA;
+        if (type == AV1_OBU_SEQUENCE_HEADER &&
+            (!payload || (pkt->data[pos + header] & 8))) /* reduced_still_picture_header */
+            return AVERROR_PATCHWELCOME;
+        if (type == AV1_OBU_FRAME || type == AV1_OBU_FRAME_HEADER) {
+            if (!payload)
+                return AVERROR_INVALIDDATA;
+            if (pkt->data[pos + header] & 0x90) { /* show_existing_frame or show_frame */
+                if (insert >= 0)
+                    return AVERROR_INVALIDDATA;
+                insert = pos;
+                ext = (pkt->data[pos] & 4) ? pkt->data[pos + 1] : -1;
+            }
+        }
+        pos += len;
+    }
+    if (insert < 0)
+        return AVERROR_INVALIDDATA;
+
+    hdr[n++] = AV1_OBU_METADATA << 3 | (ext >= 0 ? 4 : 0) | 2;
+    if (ext >= 0)
+        hdr[n++] = ext;
+    size = frame->dovi_size + 2; /* type + T.35 payload + trailing bits */
+    do {
+        hdr[n++] = (size & 127) | (size > 127 ? 128 : 0);
+        size >>= 7;
+    } while (size);
+    hdr[n++] = AV1_METADATA_TYPE_ITUT_T35;
+    ret = av_grow_packet(pkt, n + frame->dovi_size + 1);
+    if (ret < 0)
+        return ret;
+    dst = pkt->data + insert;
+    memmove(dst + n + frame->dovi_size + 1, dst, old - insert);
+    memcpy(dst, hdr, n);
+    memcpy(dst + n, frame->dovi_t35, frame->dovi_size);
+    dst[n + frame->dovi_size] = 0x80;
+    return 0;
+}
+#endif
+
 static int nvenc_retrieve_frame_data(AVCodecContext *avctx, NV_ENC_LOCK_BITSTREAM *lock_params, AVPacket *pkt)
 {
     NvencContext *ctx = avctx->priv_data;
     int res = 0;
 
-    int idx = lock_params->outputDuration;
-    NvencFrameData *frame_data = &ctx->frame_data_array[idx];
+    uint64_t idx = lock_params->outputDuration;
+    NvencFrameData *frame_data;
+    if (idx >= ctx->frame_data_array_nb)
+        return AVERROR_INVALIDDATA;
+    frame_data = &ctx->frame_data_array[idx];
+
+#if CONFIG_AV1_NVENC_ENCODER
+    if (ctx->dovi.cfg.dv_profile) {
+        res = nvenc_insert_dovi(pkt, frame_data);
+        av_freep(&frame_data->dovi_t35);
+        if (res < 0) {
+            av_log(avctx, AV_LOG_ERROR, "Cannot match Dolby Vision RPU to one AV1 display event at PTS %"PRId64".\n", pkt->pts);
+            return res;
+        }
+    }
+#endif
 
     pkt->duration = frame_data->duration;
 
@@ -3085,7 +3212,7 @@ static int nvenc_send_frame(AVCodecContext *avctx, const AVFrame *frame)
 #ifdef NVENC_HAVE_HEVC_AND_AV1_MASTERING_METADATA
         res = nvenc_set_mastering_display_data(avctx, frame, &pic_params, &mastering_disp_info, &content_light_level);
         if (res < 0)
-            return res;
+            goto release_sei;
 #endif
 
 #ifdef NVENC_HAVE_MVHEVC
@@ -3137,7 +3264,7 @@ static int nvenc_send_frame(AVCodecContext *avctx, const AVFrame *frame)
 
         res = nvenc_store_frame_data(avctx, &pic_params, frame);
         if (res < 0)
-            return res;
+            goto release_sei;
 
         nvenc_codec_specific_pic_params(avctx, frame, &pic_params, ctx->sei_data, sei_count);
     } else {
@@ -3146,20 +3273,19 @@ static int nvenc_send_frame(AVCodecContext *avctx, const AVFrame *frame)
 
     res = nvenc_push_context(avctx);
     if (res < 0)
-        return res;
+        goto release_sei;
 
     nv_status = p_nvenc->nvEncEncodePicture(ctx->nvencoder, &pic_params);
 
-    for (i = 0; i < sei_count; i++)
-        av_freep(&(ctx->sei_data[i].payload));
-
     res = nvenc_pop_context(avctx);
     if (res < 0)
-        return res;
+        goto release_sei;
 
     if (nv_status != NV_ENC_SUCCESS &&
-        nv_status != NV_ENC_ERR_NEED_MORE_INPUT)
-        return nvenc_print_error(avctx, nv_status, "EncodePicture failed!");
+        nv_status != NV_ENC_ERR_NEED_MORE_INPUT) {
+        res = nvenc_print_error(avctx, nv_status, "EncodePicture failed!");
+        goto release_sei;
+    }
 
     if (frame && frame->buf[0]) {
         av_fifo_write(ctx->output_surface_queue, &in_surf, 1);
@@ -3174,7 +3300,11 @@ static int nvenc_send_frame(AVCodecContext *avctx, const AVFrame *frame)
             av_fifo_write(ctx->output_surface_ready_queue, &tmp_out_surf, 1);
     }
 
-    return 0;
+    res = 0;
+release_sei:
+    for (i = 0; i < sei_count; i++)
+        av_freep(&(ctx->sei_data[i].payload));
+    return res;
 }
 
 int ff_nvenc_receive_packet(AVCodecContext *avctx, AVPacket *pkt)
